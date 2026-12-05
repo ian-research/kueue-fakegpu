@@ -1,0 +1,67 @@
+platform: linux/amd64
+validatedCluster:
+  openshift: 4.22.22
+  openshiftAI: 3.5.4
+  kueueOperator: 1.5.1
+  existingNvidiaGPUOperator: 26.7.3
+charts:
+  automationRevision: ff9c0e9c2fe8de6029c0844e7d24f050245f443f
+  fakeGPUVersion: 0.0.80
+  workloads:
+    version: 0.2.1
+    source: oci://quay.io/eformat/gpu-test-workloads
+    digest: sha256:8cb47aab3917631aee750d05ebec0cd7b8c4b00a2fea1e05872aa49bbb6aa853
+runtimeImages:
+  devicePlugin: quay.io/eformat/fake-gpu-operator-device-plugin@sha256:2d440cd971a2ca23873d8a4a53414b22e8b4a23ecf05bbabefe0e2072cd9b55a
+  statusUpdater: quay.io/eformat/fake-gpu-operator-status-updater@sha256:8682531efa57f266ac289d0810676ae3d9aabe8731ce89c15f5f68cab8f0e8b6
+  statusExporter: quay.io/eformat/fake-gpu-operator-status-exporter@sha256:5f044f25c711913e94451ca7456e009fe653f93b6f065b2d57d34de2454786b2
+  topologyServer: quay.io/eformat/fake-gpu-operator-topology-server@sha256:a87078e1f32cd2b1bee505e53b290e6503ef56f816876c205c25b30f3fe4c60f
+  exporterInit: docker.io/library/ubuntu@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391
+workloadImages:
+  originalPodsAndDeployments: nvcr.io/nvidia/k8s/cuda-sample@sha256:9855f4c8500addf185360474184b9efdaf4384284779aa9173dcd70164a4ae6f
+  kueueAndSupplementaryExamples: registry.access.redhat.com/ubi9/ubi-minimal@sha256:ad46a275b07f104fed21342bb7c84928d966aaf1d3dd280e384f734b6db8ad8d
+  openshiftAIWorkbench: registry.redhat.io/rhoai/odh-workbench-jupyter-pytorch-cuda-py312-rhel9@sha256:02afbeea04a2767495a3e7fc205f2dd4d57bbe40e98cb2c688ac7e813d03aeef
+  openshiftAIAuthProxy: registry.redhat.io/rhoai/odh-kube-rbac-proxy-rhel9@sha256:1e16ad45d21e99b516de126a4f6d4ec2768e299e4f4f542c4939722c9fed3b24
+buildImages:
+  goToolset: registry.access.redhat.com/ubi9/go-toolset@sha256:0706c592277dc4ea08b4ee7859d9e6ba978fed4dde78278624bf7bee91eddc10
+  configFrontend: quay.io/eformat/gpu-config-plugin@sha256:ecd5d5a396319295fca0136c01225f99ab2b509493b35d85dc82061c01cb7f45
+  bookingFrontend: quay.io/eformat/gpu-booking-plugin@sha256:ad52d06eff0b0e3c636d91062c2ef503c13ab43d0ab5c1e1e3117030ae6754d0
+customPluginArchives:
+  gpuConfig:
+    sourceRevision: f7d2aa6c1be1029ba3649b7cc30d0cc601fdb3a
+    sourceManifestDigest: sha256:19b7a90669a3b565486b49abb8fb1dcddf968349872751bedea159b968038079
+    ociManifestDigest: sha256:61a6b9899e5a3ac693daa15f3519db5302d8a8ba52ee4bdcc567467b86539565
+  gpuBooking:
+    sourceRevision: 82e8918fa9af5b28acf5e5a0437946ce9cdb0614
+    sourceManifestDigest: sha256:c48fad5a3e01bbe8b2ac5ac35db040dbdda153874ec408a7f7582a6489e88156
+    ociManifestDigest: sha256:7da96893a1fdbc41917c7d3ef19770edc16e899ee18e257d0f5068a3d275535a
+mirror:
+  repository: quay.io/rh-demos/kueue-fakegpu
+  images:
+    devicePlugin:
+      tag: fake-gpu-device-plugin-ff9c0e9
+      digest: sha256:2d440cd971a2ca23873d8a4a53414b22e8b4a23ecf05bbabefe0e2072cd9b55a
+    statusUpdater:
+      tag: fake-gpu-status-updater-ff9c0e9
+      digest: sha256:8682531efa57f266ac289d0810676ae3d9aabe8731ce89c15f5f68cab8f0e8b6
+    statusExporter:
+      tag: fake-gpu-status-exporter-ff9c0e9
+      digest: sha256:5f044f25c711913e94451ca7456e009fe653f93b6f065b2d57d34de2454786b2
+    topologyServer:
+      tag: fake-gpu-topology-server-ff9c0e9
+      digest: sha256:a87078e1f32cd2b1bee505e53b290e6503ef56f816876c205c25b30f3fe4c60f
+    exporterInit:
+      tag: ubuntu-24.04-showroom
+      digest: sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391
+    originalPodsAndDeployments:
+      tag: cuda-sample-vectoradd-cuda12.5.0
+      digest: sha256:9855f4c8500addf185360474184b9efdaf4384284779aa9173dcd70164a4ae6f
+    kueueAndSupplementaryExamples:
+      tag: ubi9-minimal-showroom
+      digest: sha256:ad46a275b07f104fed21342bb7c84928d966aaf1d3dd280e384f734b6db8ad8d
+    gpuConfig:
+      tag: showroom-gpu-config-coexist-f7d2aa6
+      digest: sha256:61a6b9899e5a3ac693daa15f3519db5302d8a8ba52ee4bdcc567467b86539565
+    gpuBooking:
+      tag: showroom-gpu-booking-coexist-82e8918
+      digest: sha256:7da96893a1fdbc41917c7d3ef19770edc16e899ee18e257d0f5068a3d275535a

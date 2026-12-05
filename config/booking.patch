@@ -1,0 +1,1043 @@
+diff --git a/cmd/backend/main.go b/cmd/backend/main.go
+index 8254939..19715cb 100644
+--- a/cmd/backend/main.go
++++ b/cmd/backend/main.go
+@@ -39,34 +39,11 @@ func main() {
+ 		}
+ 	}
+ 
+-	// Kueue sync config
+-	kube.KueueSyncEnabled = os.Getenv("KUEUE_SYNC_ENABLED") == "true"
+-	kube.KueueSyncInterval = 60
+-	if v := os.Getenv("KUEUE_SYNC_INTERVAL"); v != "" {
+-		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+-			kube.KueueSyncInterval = n
+-		}
+-	}
+-	kube.KueueBookingDays = 0
+-	if v := os.Getenv("KUEUE_BOOKING_DAYS"); v != "" {
+-		if n, err := strconv.Atoi(v); err == nil && n >= 0 {
+-			kube.KueueBookingDays = n
+-		}
+-	}
+-
+-	// GPU discovery config
+-	kube.DiscoveryEnabled = os.Getenv("GPU_DISCOVERY_ENABLED") == "true"
+-	kube.DiscoveryInterval = 600
+-	if v := os.Getenv("GPU_DISCOVERY_INTERVAL"); v != "" {
+-		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+-			kube.DiscoveryInterval = n
+-		}
+-	}
+-
+-	// Dev mode (anonymous admin access when outside cluster)
+-	api.DevMode = os.Getenv("DEV_MODE") == "true"
+-	if api.DevMode {
+-		slog.Warn("DEV_MODE enabled — anonymous admin access is active, do NOT use in production")
++	user1 := os.Getenv("SHOWROOM_USER1")
++	user2 := os.Getenv("SHOWROOM_USER2")
++	if user1 == "" || user2 == "" || user1 == user2 {
++		slog.Error("configure two distinct Showroom users")
++		os.Exit(1)
+ 	}
+ 
+ 	// Load GPU config from file (falls back to built-in defaults if not found)
+@@ -82,7 +59,8 @@ func main() {
+ 		cfg := database.GetGPUConfig()
+ 		slog.Info("GPU config loaded", "path", gpuConfigPath, "resources", len(cfg.Resources), "totalCPU", cfg.TotalCPU, "totalMemory", cfg.TotalMemory)
+ 	} else {
+-		slog.Info("GPU config file not found, using built-in defaults", "path", gpuConfigPath)
++		slog.Error("Showroom GPU config file is required", "path", gpuConfigPath)
++		os.Exit(1)
+ 	}
+ 
+ 	// Init database
+@@ -93,9 +71,15 @@ func main() {
+ 	defer database.Close()
+ 	slog.Info("database initialized", "path", dbPath)
+ 
+-	// Init Kubernetes client, GPU discovery, and sync loops
++	// Start the scoped reservation and usage reconcilers.
+ 	kube.InitK8sClient()
+-	kube.InitDiscovery()
++	if !kube.K8sAvailable() {
++		slog.Error("Showroom reservation sync requires the in-cluster service account")
++		os.Exit(1)
++	}
++	kube.KueueSyncEnabled = true
++	kube.KueueSyncInterval = 15
++	kube.KueueBookingDays = 1
+ 	kube.InitKueueSync()
+ 	kube.InitReservationSync()
+ 
+@@ -106,6 +90,16 @@ func main() {
+ 	apiRouter := r.PathPrefix("/api").Subrouter()
+ 	apiRouter.Use(api.RateLimitMiddleware)
+ 	apiRouter.Use(api.AuthMiddleware)
++	apiRouter.Use(func(next http.Handler) http.Handler {
++		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++			user := api.GetUser(r)
++			if r.URL.Path != "/api/health" && !user.IsAdmin && kube.ShowroomUserNamespace(user.Username) == "" {
++				http.Error(w, "Showroom project access required", http.StatusForbidden)
++				return
++			}
++			next.ServeHTTP(w, r)
++		})
++	})
+ 
+ 	// Auth
+ 	apiRouter.HandleFunc("/auth/me", api.MeHandler).Methods("GET")
+@@ -120,14 +114,13 @@ func main() {
+ 	apiRouter.HandleFunc("/bookings/bulk", api.BulkBookingHandler).Methods("POST")
+ 	apiRouter.HandleFunc("/bookings/bulk/cancel", api.BulkCancelHandler).Methods("DELETE")
+ 
+-	// Workloads
++	// Lab Workloads
+ 	apiRouter.HandleFunc("/workloads/preempted", api.PreemptedWorkloadsHandler).Methods("GET")
+ 
+ 	// Admin
+ 	apiRouter.HandleFunc("/admin", api.AdminListBookings).Methods("GET")
+ 	apiRouter.HandleFunc("/admin", api.AdminDeleteBooking).Methods("DELETE")
+-	apiRouter.HandleFunc("/admin/reservations", api.AdminReservationToggleHandler).Methods("POST")
+-	apiRouter.HandleFunc("/admin/discover", api.AdminDiscoverGPUHandler).Methods("POST")
++
+ 	apiRouter.HandleFunc("/admin/database/export", api.AdminExportDatabase).Methods("GET")
+ 	apiRouter.HandleFunc("/admin/database/import", api.AdminImportDatabase).Methods("POST")
+ 
+diff --git a/pkg/api/bookings.go b/pkg/api/bookings.go
+index 55e4c54..54993c5 100644
+--- a/pkg/api/bookings.go
++++ b/pkg/api/bookings.go
+@@ -7,6 +7,7 @@ import (
+ 	"fmt"
+ 	"log/slog"
+ 	"net/http"
++	"os"
+ 	"time"
+ 
+ 	"github.com/eformat/gpu-booking-plugin/pkg/database"
+@@ -27,7 +28,7 @@ var namespaceExistsFn = func(ns string) (bool, error) {
+ // that the user may administer it. Returns an error message and HTTP status on
+ // failure, or "" on success.
+ func validateSystemBookingTarget(ctx context.Context, user *UserInfo, target string) (string, int) {
+-	if !IsValidK8sName(target) {
++	if !IsValidK8sName(target) || (os.Getenv("SHOWROOM_USER1") != "" && target != "showroom-user1" && target != "showroom-user2") {
+ 		return "invalid_namespace", http.StatusBadRequest
+ 	}
+ 	exists, err := namespaceExistsFn(target)
+@@ -124,12 +125,8 @@ func GetBookings(w http.ResponseWriter, r *http.Request) {
+ 		utcStart := base.Add(time.Duration((float64(b.StartHour) - b.UtcOffset) * float64(time.Hour)))
+ 		utcEnd := base.Add(time.Duration((float64(b.EndHour) - b.UtcOffset) * float64(time.Hour)))
+ 		if !now.Before(utcStart) && now.Before(utcEnd) {
+-			if _, ok := activeRes[b.User]; !ok {
+-				if b.BookingType == database.BookingTypeSystem {
+-					activeRes[b.User] = "system-" + b.User
+-				} else {
+-					activeRes[b.User] = "user-" + b.User
+-				}
++			if queue := kube.ShowroomReservationQueue(b.User, b.BookingType == database.BookingTypeSystem); queue != "" {
++				activeRes[b.User] = queue
+ 			}
+ 		}
+ 	}
+@@ -147,15 +144,15 @@ func CreateBooking(w http.ResponseWriter, r *http.Request) {
+ 	db := database.DB()
+ 
+ 	var req struct {
+-		Resource       string  `json:"resource"`
+-		SlotIndex      int     `json:"slotIndex"`
+-		Date           string  `json:"date"`
+-		SlotType       string  `json:"slotType"`
+-		Description    string  `json:"description"`
+-		StartHour      int     `json:"startHour"`
+-		EndHour        int     `json:"endHour"`
+-		UtcOffset      float64 `json:"utcOffset"`
+-		TargetNamespace string `json:"targetNamespace"`
++		Resource        string  `json:"resource"`
++		SlotIndex       int     `json:"slotIndex"`
++		Date            string  `json:"date"`
++		SlotType        string  `json:"slotType"`
++		Description     string  `json:"description"`
++		StartHour       int     `json:"startHour"`
++		EndHour         int     `json:"endHour"`
++		UtcOffset       float64 `json:"utcOffset"`
++		TargetNamespace string  `json:"targetNamespace"`
+ 	}
+ 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+ 		HttpError(w, http.StatusBadRequest, "invalid_request")
+diff --git a/pkg/kube/kueue.go b/pkg/kube/kueue.go
+index 8597819..fda2bf7 100644
+--- a/pkg/kube/kueue.go
++++ b/pkg/kube/kueue.go
+@@ -35,11 +35,11 @@ type k8sMetadata struct {
+ }
+ 
+ type k8sLocalQueueStatus struct {
+-	ReservingWorkloads  int                   `json:"reservingWorkloads"`
+-	AdmittedWorkloads   int                   `json:"admittedWorkloads"`
+-	FlavorUsage         []k8sFlavorUsageEntry `json:"flavorUsage"`
+-	FlavorsReservation  []k8sFlavorUsageEntry `json:"flavorsReservation"`
+-	FlavorsUsage        []k8sFlavorUsageEntry `json:"flavorsUsage"`
++	ReservingWorkloads int                   `json:"reservingWorkloads"`
++	AdmittedWorkloads  int                   `json:"admittedWorkloads"`
++	FlavorUsage        []k8sFlavorUsageEntry `json:"flavorUsage"`
++	FlavorsReservation []k8sFlavorUsageEntry `json:"flavorsReservation"`
++	FlavorsUsage       []k8sFlavorUsageEntry `json:"flavorsUsage"`
+ }
+ 
+ type k8sFlavorUsageEntry struct {
+@@ -78,13 +78,9 @@ var (
+ )
+ 
+ func InitK8sClient() {
+-	if initK8sInCluster() {
+-		return
+-	}
+-	if initK8sFromKubeconfig() {
+-		return
++	if !initK8sInCluster() {
++		slog.Error("Showroom requires the in-cluster service account")
+ 	}
+-	slog.Info("k8s client: no cluster access available")
+ }
+ 
+ // K8sAvailable reports whether a Kubernetes API client is configured.
+@@ -310,31 +306,31 @@ func kueueSync() error {
+ }
+ 
+ func listLocalQueues() (*k8sLocalQueueList, error) {
+-	body, err := K8sGet("/apis/kueue.x-k8s.io/v1beta1/localqueues")
+-	if err != nil {
+-		return nil, err
+-	}
+-	var list k8sLocalQueueList
+-	if err := json.Unmarshal(body, &list); err != nil {
+-		return nil, fmt.Errorf("parsing local queue list: %w", err)
++	var scoped k8sLocalQueueList
++	for _, ns := range []string{"showroom-user1", "showroom-user2"} {
++		path := "/apis/kueue.x-k8s.io/v1beta2/namespaces/" + ns + "/localqueues"
++		body, err := K8sGet(path)
++		if err != nil {
++			return nil, err
++		}
++		var list k8sLocalQueueList
++		if err := json.Unmarshal(body, &list); err != nil {
++			return nil, fmt.Errorf("parsing Showroom LocalQueues: %w", err)
++		}
++		scoped.Items = append(scoped.Items, list.Items...)
+ 	}
+-	return &list, nil
++	return &scoped, nil
+ }
+ 
+ func getNamespaceRequester(ns string) (string, error) {
+-	body, err := K8sGet("/api/v1/namespaces/" + ns)
+-	if err != nil {
+-		return "", err
+-	}
+-	var namespace k8sNamespace
+-	if err := json.Unmarshal(body, &namespace); err != nil {
+-		return "", fmt.Errorf("parsing namespace: %w", err)
+-	}
+-	owner := namespace.Metadata.Labels["rhai-tmm.dev/owner"]
+-	if owner == "" {
+-		return ns, nil
++	switch ns {
++	case "showroom-user1":
++		return os.Getenv("SHOWROOM_USER1"), nil
++	case "showroom-user2":
++		return os.Getenv("SHOWROOM_USER2"), nil
++	default:
++		return "", fmt.Errorf("unexpected Showroom namespace %q", ns)
+ 	}
+-	return owner, nil
+ }
+ 
+ func K8sGet(path string) ([]byte, error) {
+@@ -377,7 +373,6 @@ func parseResourceCount(total string) int {
+ 	return 0
+ }
+ 
+-
+ func getBookingDates() []string {
+ 	today := time.Now().UTC()
+ 	var days int
+@@ -436,7 +431,7 @@ func syncBookings(usages []resourceUsage, dates []string) error {
+ 		})
+ 
+ 		// Build set of slots occupied by reserved bookings (per date) and count per user
+-		reservedSlots := map[string]map[int]bool{}     // date -> set of slot indices
++		reservedSlots := map[string]map[int]bool{}      // date -> set of slot indices
+ 		reservedSlotUser := map[string]map[int]string{} // date -> slot index -> normalised user
+ 		userReserved := map[string]map[string]int{}     // date -> normalised user -> count of reserved slots
+ 		for _, date := range dates {
+@@ -635,12 +630,7 @@ func ListPreemptedWorkloads() ([]PreemptedWorkload, error) {
+ 		return nil, nil
+ 	}
+ 
+-	body, err := K8sGet("/apis/kueue.x-k8s.io/v1beta1/workloads")
+-	if err != nil {
+-		return nil, fmt.Errorf("listing workloads: %w", err)
+-	}
+-
+-	var list struct {
++	type workloadList struct {
+ 		Items []struct {
+ 			Metadata struct {
+ 				Name      string `json:"name"`
+@@ -666,8 +656,17 @@ func ListPreemptedWorkloads() ([]PreemptedWorkload, error) {
+ 			} `json:"status"`
+ 		} `json:"items"`
+ 	}
+-	if err := json.Unmarshal(body, &list); err != nil {
+-		return nil, fmt.Errorf("parsing workload list: %w", err)
++	var list workloadList
++	for _, namespace := range []string{"showroom-user1", "showroom-user2"} {
++		body, err := K8sGet("/apis/kueue.x-k8s.io/v1beta2/namespaces/" + namespace + "/workloads")
++		if err != nil {
++			return nil, fmt.Errorf("listing Showroom workloads: %w", err)
++		}
++		var part workloadList
++		if err := json.Unmarshal(body, &part); err != nil {
++			return nil, fmt.Errorf("parsing Showroom workload list: %w", err)
++		}
++		list.Items = append(list.Items, part.Items...)
+ 	}
+ 
+ 	var result []PreemptedWorkload
+diff --git a/pkg/kube/reservations.go b/pkg/kube/reservations.go
+index 14ed134..b3f70ba 100644
+--- a/pkg/kube/reservations.go
++++ b/pkg/kube/reservations.go
+@@ -51,7 +51,8 @@ func sanitizeK8sName(name string) string {
+ var ReservationSyncEnabled = true
+ 
+ // syncState tracks coalesced sync requests:
+-//   0 = idle, 1 = running, 2 = running + re-run requested
++//
++//	0 = idle, 1 = running, 2 = running + re-run requested
+ var syncState int32
+ 
+ // TriggerSyncReservations requests a reservation sync without blocking the caller.
+@@ -128,49 +129,20 @@ func InitReservationSync() {
+ }
+ 
+ func reservationCleanerLoop() {
+-	time.Sleep(10 * time.Second)
+-	for {
+-		if ReservationSyncEnabled {
+-			SyncReservations()
+-			if err := cleanExpiredReservations(); err != nil {
+-				slog.Error("reservation cleaner error", "error", err)
+-			}
+-		}
+-		time.Sleep(reservationCleanInterval)
++	ticker := time.NewTicker(15 * time.Second)
++	defer ticker.Stop()
++	TriggerSyncReservations()
++	for range ticker.C {
++		TriggerSyncReservations()
+ 	}
+ }
+ 
+ func SyncReservations() {
+-	if k8sHost == "" || k8sToken == "" || !ReservationSyncEnabled {
++	if !K8sAvailable() || !ReservationSyncEnabled {
+ 		return
+ 	}
+-
+-	reservations, err := getActiveReservations()
+-	if err != nil {
+-		slog.Error("reservation sync failed", "error", err)
+-		return
+-	}
+-
+-	for _, res := range reservations {
+-		if err := applyUserReservation(res); err != nil {
+-			slog.Error("reservation sync: failed to apply for user", "user", res.User, "error", err)
+-		}
+-	}
+-
+-	activeUsers := map[string]bool{}
+-	for _, res := range reservations {
+-		activeUsers[res.cqName()] = true
+-	}
+-	if err := removeStaleReservations(activeUsers); err != nil {
+-		slog.Error("reservation sync: failed to remove stale", "error", err)
+-	}
+-
+-	if err := applyCohortRemaining(reservations); err != nil {
+-		slog.Error("reservation sync: failed to update cohort", "error", err)
+-	}
+-
+-	if len(reservations) > 0 {
+-		slog.Info("reservation sync: applied user reservations", "count", len(reservations))
++	if err := syncShowroomReservations(); err != nil {
++		slog.Error("Showroom reservation sync failed", "error", err)
+ 	}
+ }
+ 
+diff --git a/pkg/kube/showroom.go b/pkg/kube/showroom.go
+new file mode 100644
+index 0000000..64a27d1
+--- /dev/null
++++ b/pkg/kube/showroom.go
+@@ -0,0 +1,271 @@
++package kube
++
++import (
++	"bytes"
++	"encoding/json"
++	"fmt"
++	"io"
++	"maps"
++	"net/http"
++	"os"
++	"strconv"
++	"strings"
++	"sync"
++
++	"github.com/eformat/gpu-booking-plugin/pkg/database"
++)
++
++const (
++	showroomCohort   = "/apis/kueue.x-k8s.io/v1beta2/cohorts/showroom-gpu"
++	showroomQueue1   = "/apis/kueue.x-k8s.io/v1beta2/clusterqueues/showroom-reserved-user1"
++	showroomQueue2   = "/apis/kueue.x-k8s.io/v1beta2/clusterqueues/showroom-reserved"
++	showroomPool     = "showroom-l40s"
++	showroomOwnerKey = "gpulab.example.com/lab"
++)
++
++var showroomSyncMu sync.Mutex
++
++type showroomQuotas struct {
++	Metadata struct {
++		ResourceVersion string
++		Labels          map[string]string
++	}
++	Spec struct {
++		ResourceGroups []map[string]any
++	}
++}
++
++type showroomQuotaTarget struct {
++	path     string
++	contents showroomQuotas
++	current  map[string]int
++	desired  map[string]int
++}
++
++func ShowroomUserNamespace(user string) string {
++	switch {
++	case user != "" && user == os.Getenv("SHOWROOM_USER1"):
++		return "showroom-user1"
++	case user != "" && user == os.Getenv("SHOWROOM_USER2"):
++		return "showroom-user2"
++	default:
++		return ""
++	}
++}
++
++func ShowroomReservationQueue(user string, system bool) string {
++	if !system {
++		user = ShowroomUserNamespace(user)
++	}
++	switch user {
++	case "showroom-user1":
++		return "showroom-reserved-user1"
++	case "showroom-user2":
++		return "showroom-reserved"
++	default:
++		return ""
++	}
++}
++
++func showroomLimits(resources []database.GPUResourceSpec) (map[string]int, error) {
++	limits := make(map[string]int, len(resources))
++	for _, spec := range resources {
++		if _, exists := limits[spec.Type]; exists {
++			return nil, fmt.Errorf("duplicate Showroom booking resource %s", spec.Type)
++		}
++		limits[spec.Type] = spec.Count
++	}
++
++	l40s := map[string]int{"nvidia.com/gpu": 8}
++	// Retain the existing two-resource inventory during a backend-only update.
++	legacyGB200 := map[string]int{"nvidia.com/gpu": 8, "nvidia.com/mig-1g.23gb": 56}
++	gb200 := map[string]int{
++		"nvidia.com/gpu":          8,
++		"nvidia.com/mig-7g.189gb": 8,
++		"nvidia.com/mig-3g.93gb":  16,
++		"nvidia.com/mig-2g.47gb":  16,
++		"nvidia.com/mig-1g.23gb":  56,
++	}
++	if maps.Equal(limits, l40s) || maps.Equal(limits, legacyGB200) || maps.Equal(limits, gb200) {
++		return limits, nil
++	}
++	return nil, fmt.Errorf("booking inventory must match the L40S or GB200 Showroom profile")
++}
++
++func showroomPlan(available map[string]int, reservations []userReservation) (map[string]map[string]int, error) {
++	result := map[string]map[string]int{showroomCohort: {}, showroomQueue1: {}, showroomQueue2: {}}
++	for kind, count := range available {
++		result[showroomCohort][kind] = count
++		result[showroomQueue1][kind] = 0
++		result[showroomQueue2][kind] = 0
++	}
++	for _, reservation := range reservations {
++		var queue string
++		switch ShowroomReservationQueue(reservation.User, reservation.IsSystem) {
++		case "showroom-reserved-user1":
++			queue = showroomQueue1
++		case "showroom-reserved":
++			queue = showroomQueue2
++		default:
++			continue
++		}
++		for kind, count := range reservation.Resources {
++			if available[kind] == 0 || count == 0 {
++				continue
++			}
++			if count < 0 || result[showroomCohort][kind] < count {
++				return nil, fmt.Errorf("active bookings exceed the Showroom %s capacity", kind)
++			}
++			result[queue][kind] += count
++			result[showroomCohort][kind] -= count
++		}
++	}
++	return result, nil
++}
++
++func showroomRequest(method, path string, body []byte, result any) error {
++	req, err := http.NewRequest(method, k8sHost+path, bytes.NewReader(body))
++	if err != nil {
++		return err
++	}
++	req.Header.Set("Authorization", "Bearer "+k8sToken)
++	req.Header.Set("Accept", "application/json")
++	if method == http.MethodPatch {
++		req.Header.Set("Content-Type", "application/merge-patch+json")
++	}
++	res, err := k8sHTTPClient.Do(req)
++	if err != nil {
++		return err
++	}
++	defer res.Body.Close()
++	if res.StatusCode != http.StatusOK {
++		reason, _ := io.ReadAll(io.LimitReader(res.Body, 4096))
++		return fmt.Errorf("%s %s returned %d: %s", method, path, res.StatusCode, reason)
++	}
++	return json.NewDecoder(res.Body).Decode(result)
++}
++
++func (target *showroomQuotaTarget) resources() ([]any, error) {
++	groups := target.contents.Spec.ResourceGroups
++	if len(groups) != 1 {
++		return nil, fmt.Errorf("%s expected one Showroom resource group", target.path)
++	}
++	flavors, ok := groups[0]["flavors"].([]any)
++	if !ok || len(flavors) != 1 {
++		return nil, fmt.Errorf("%s expected one Showroom flavor", target.path)
++	}
++	flavor, ok := flavors[0].(map[string]any)
++	if !ok || flavor["name"] != showroomPool {
++		return nil, fmt.Errorf("%s has an unexpected resource flavor", target.path)
++	}
++	resources, ok := flavor["resources"].([]any)
++	if !ok {
++		return nil, fmt.Errorf("%s has no resources", target.path)
++	}
++	return resources, nil
++}
++
++func (target *showroomQuotaTarget) load() error {
++	if err := showroomRequest(http.MethodGet, target.path, nil, &target.contents); err != nil {
++		return err
++	}
++	if target.contents.Metadata.Labels[showroomOwnerKey] != "showroom" {
++		return fmt.Errorf("%s lacks the Showroom ownership label", target.path)
++	}
++	resources, err := target.resources()
++	if err != nil {
++		return err
++	}
++	target.current = map[string]int{}
++	for _, item := range resources {
++		quota, ok := item.(map[string]any)
++		if !ok {
++			return fmt.Errorf("invalid quota entry on %s", target.path)
++		}
++		name, _ := quota["name"].(string)
++		if !strings.HasPrefix(name, "nvidia.com/") {
++			continue
++		}
++		if _, known := target.desired[name]; !known {
++			return fmt.Errorf("%s simulator resources and booking capacities differ for %s", target.path, name)
++		}
++		value, err := strconv.Atoi(fmt.Sprint(quota["nominalQuota"]))
++		if err != nil || value < 0 {
++			return fmt.Errorf("invalid GPU quota on %s for %s", target.path, name)
++		}
++		target.current[name] = value
++	}
++	if len(target.current) != len(target.desired) {
++		return fmt.Errorf("%s simulator resources and booking capacities differ", target.path)
++	}
++	return nil
++}
++
++func (target *showroomQuotaTarget) apply(decreasing bool) error {
++	resources, err := target.resources()
++	if err != nil {
++		return err
++	}
++	changed := false
++	for _, item := range resources {
++		quota := item.(map[string]any)
++		name, _ := quota["name"].(string)
++		current, known := target.current[name]
++		if !known {
++			continue
++		}
++		want := target.desired[name]
++		if (decreasing && want < current) || (!decreasing && want > current) {
++			quota["nominalQuota"] = strconv.Itoa(want)
++			target.current[name] = want
++			changed = true
++		}
++	}
++	if !changed {
++		return nil
++	}
++	body, err := json.Marshal(map[string]any{
++		"metadata": map[string]string{"resourceVersion": target.contents.Metadata.ResourceVersion},
++		"spec":     map[string]any{"resourceGroups": target.contents.Spec.ResourceGroups},
++	})
++	if err != nil {
++		return err
++	}
++	return showroomRequest(http.MethodPatch, target.path, body, &target.contents)
++}
++
++func syncShowroomReservations() error {
++	showroomSyncMu.Lock()
++	defer showroomSyncMu.Unlock()
++	limits, err := showroomLimits(database.GetGPUConfig().Resources)
++	if err != nil {
++		return err
++	}
++	reservations, err := getActiveReservations()
++	if err != nil {
++		return err
++	}
++	desired, err := showroomPlan(limits, reservations)
++	if err != nil {
++		return err
++	}
++
++	targets := []*showroomQuotaTarget{}
++	for _, path := range []string{showroomCohort, showroomQueue1, showroomQueue2} {
++		target := &showroomQuotaTarget{path: path, desired: desired[path]}
++		if err := target.load(); err != nil {
++			return err
++		}
++		targets = append(targets, target)
++	}
++	// Complete reductions first. A partial update can temporarily reduce the
++	// budget, but cannot double-count a reserved device across queues.
++	for _, decreasing := range []bool{true, false} {
++		for _, target := range targets {
++			if err := target.apply(decreasing); err != nil {
++				return err
++			}
++		}
++	}
++	return reconcileShowroomProfiles(limits, desired)
++}
+diff --git a/pkg/kube/showroom_profiles.go b/pkg/kube/showroom_profiles.go
+new file mode 100644
+index 0000000..d9036c8
+--- /dev/null
++++ b/pkg/kube/showroom_profiles.go
+@@ -0,0 +1,213 @@
++package kube
++
++import (
++	"bytes"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"io"
++	"net/http"
++	"reflect"
++	"strconv"
++)
++
++const (
++	showroomProfileAPI     = "/apis/infrastructure.opendatahub.io/v1"
++	showroomProfileManager = "showroom-booking"
++	showroomProfileQueue   = "showroom-reserved"
++)
++
++var showroomProfileResources = []string{
++	"nvidia.com/gpu",
++	"nvidia.com/mig-7g.189gb",
++	"nvidia.com/mig-3g.93gb",
++	"nvidia.com/mig-2g.47gb",
++	"nvidia.com/mig-1g.23gb",
++}
++
++type showroomProfileMetadata struct {
++	Name            string            `json:"name"`
++	Namespace       string            `json:"namespace"`
++	UID             string            `json:"uid,omitempty"`
++	ResourceVersion string            `json:"resourceVersion,omitempty"`
++	Labels          map[string]string `json:"labels"`
++	Annotations     map[string]string `json:"annotations"`
++}
++
++type showroomProfile struct {
++	APIVersion string                  `json:"apiVersion"`
++	Kind       string                  `json:"kind"`
++	Metadata   showroomProfileMetadata `json:"metadata"`
++	Spec       map[string]any          `json:"spec"`
++}
++
++func showroomProfileName(resource string) string {
++	return "reserved-" + normalizedResourceID(resource)
++}
++
++func makeShowroomProfile(namespace, resource string, count int) showroomProfile {
++	display := "Reserved GPU"
++	accelerator := "NVIDIA GPU"
++	if resource != "nvidia.com/gpu" {
++		display = "Reserved " + normalizedResourceID(resource)
++		accelerator = resource
++	}
++	description := fmt.Sprintf("Current reservation: %d %s. Uses the project reserved LocalQueue.", count, resource)
++	cpuDefault, cpuMax, memoryMax := "1", "2", "4Gi"
++	if namespace == "showroom-user2" {
++		// Leave headroom in the reserved queue for the Workbench auth proxy.
++		cpuDefault, cpuMax, memoryMax = "500m", "750m", "2Gi"
++	}
++	identifier := func(name, display, kind, minimum, standard, maximum string) map[string]any {
++		return map[string]any{
++			"identifier": name, "displayName": display, "resourceType": kind,
++			"minCount": minimum, "defaultCount": standard, "maxCount": maximum,
++		}
++	}
++	return showroomProfile{
++		APIVersion: "infrastructure.opendatahub.io/v1",
++		Kind:       "HardwareProfile",
++		Metadata: showroomProfileMetadata{
++			Name:      showroomProfileName(resource),
++			Namespace: namespace,
++			Labels: map[string]string{
++				showroomOwnerKey:               "showroom",
++				"app.kubernetes.io/managed-by": showroomProfileManager,
++			},
++			Annotations: map[string]string{
++				"opendatahub.io/display-name":                 display,
++				"opendatahub.io/description":                  description,
++				"opendatahub.io/disabled":                     "false",
++				"opendatahub.io/dashboard-feature-visibility": "[]",
++			},
++		},
++		Spec: map[string]any{
++			"identifiers": []any{
++				identifier("cpu", "CPU", "CPU", "250m", cpuDefault, cpuMax),
++				identifier("memory", "Memory", "Memory", "256Mi", "1Gi", memoryMax),
++				identifier(resource, accelerator, "Accelerator", "1", "1", strconv.Itoa(max(1, count))),
++			},
++			"scheduling": map[string]any{
++				"type":  "Queue",
++				"kueue": map[string]any{"localQueueName": showroomProfileQueue},
++			},
++		},
++	}
++}
++
++func showroomProfileRequest(method, path string, payload, output any) (int, error) {
++	var body []byte
++	if payload != nil {
++		var err error
++		body, err = json.Marshal(payload)
++		if err != nil {
++			return 0, err
++		}
++	}
++	req, err := http.NewRequest(method, k8sHost+path, bytes.NewReader(body))
++	if err != nil {
++		return 0, err
++	}
++	req.Header.Set("Authorization", "Bearer "+k8sToken)
++	req.Header.Set("Accept", "application/json")
++	if payload != nil {
++		contentType := "application/json"
++		if method == http.MethodPatch {
++			contentType = "application/merge-patch+json"
++		}
++		req.Header.Set("Content-Type", contentType)
++	}
++	resp, err := k8sHTTPClient.Do(req)
++	if err != nil {
++		return 0, err
++	}
++	defer resp.Body.Close()
++	if resp.StatusCode >= 300 {
++		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
++		return resp.StatusCode, fmt.Errorf("%s %s returned %d: %s", method, path, resp.StatusCode, truncateBody(body))
++	}
++	if output != nil {
++		if err := json.NewDecoder(resp.Body).Decode(output); err != nil {
++			return resp.StatusCode, err
++		}
++	}
++	return resp.StatusCode, nil
++}
++
++func reconcileShowroomProfile(namespace, resource string, count int, wanted bool) error {
++	base := showroomProfileAPI + "/namespaces/" + namespace + "/hardwareprofiles"
++	path := base + "/" + showroomProfileName(resource)
++	var existing showroomProfile
++	status, err := showroomProfileRequest(http.MethodGet, path, nil, &existing)
++	if status == http.StatusNotFound {
++		if wanted {
++			_, err = showroomProfileRequest(http.MethodPost, base, makeShowroomProfile(namespace, resource, count), nil)
++			return err
++		}
++		return nil
++	}
++	if err != nil {
++		return err
++	}
++	if existing.Metadata.Labels[showroomOwnerKey] != "showroom" ||
++		existing.Metadata.Labels["app.kubernetes.io/managed-by"] != showroomProfileManager {
++		if wanted {
++			return fmt.Errorf("HardwareProfile %s/%s is owned by another application", namespace, existing.Metadata.Name)
++		}
++		return nil
++	}
++	if !wanted {
++		options := map[string]any{
++			"apiVersion": "v1",
++			"kind":       "DeleteOptions",
++			"preconditions": map[string]string{
++				"uid":             existing.Metadata.UID,
++				"resourceVersion": existing.Metadata.ResourceVersion,
++			},
++		}
++		status, err := showroomProfileRequest(http.MethodDelete, path, options, nil)
++		if status == http.StatusNotFound {
++			return nil
++		}
++		return err
++	}
++
++	desired := makeShowroomProfile(namespace, resource, count)
++	sameAnnotations := true
++	for key, value := range desired.Metadata.Annotations {
++		if existing.Metadata.Annotations[key] != value {
++			sameAnnotations = false
++			break
++		}
++	}
++	if sameAnnotations && reflect.DeepEqual(existing.Spec, desired.Spec) {
++		return nil
++	}
++	desired.Metadata.ResourceVersion = existing.Metadata.ResourceVersion
++	_, err = showroomProfileRequest(http.MethodPatch, path, desired, nil)
++	return err
++}
++
++func reconcileShowroomProfiles(limits map[string]int, desired map[string]map[string]int) error {
++	var problems []error
++	for _, project := range []struct{ namespace, queue string }{
++		{"showroom-user1", showroomQueue1},
++		{"showroom-user2", showroomQueue2},
++	} {
++		reserved := desired[project.queue]
++		active := false
++		for _, count := range reserved {
++			if count > 0 {
++				active = true
++				break
++			}
++		}
++		for _, resource := range showroomProfileResources {
++			wanted := active && limits[resource] > 0
++			if err := reconcileShowroomProfile(project.namespace, resource, reserved[resource], wanted); err != nil {
++				problems = append(problems, err)
++			}
++		}
++	}
++	return errors.Join(problems...)
++}
+diff --git a/pkg/kube/showroom_profiles_test.go b/pkg/kube/showroom_profiles_test.go
+new file mode 100644
+index 0000000..ea23218
+--- /dev/null
++++ b/pkg/kube/showroom_profiles_test.go
+@@ -0,0 +1,30 @@
++package kube
++
++import "testing"
++
++func TestShowroomReservedProfileMatchesQuota(t *testing.T) {
++	for _, tt := range []struct {
++		resource, name string
++		count          int
++		wantMax        string
++	}{
++		{"nvidia.com/gpu", "reserved-gpu", 8, "8"},
++		{"nvidia.com/mig-7g.189gb", "reserved-mig-189gb", 0, "1"},
++		{"nvidia.com/mig-3g.93gb", "reserved-mig-93gb", 4, "4"},
++		{"nvidia.com/mig-2g.47gb", "reserved-mig-47gb", 0, "1"},
++		{"nvidia.com/mig-1g.23gb", "reserved-mig-23gb", 4, "4"},
++	} {
++		profile := makeShowroomProfile("showroom-user1", tt.resource, tt.count)
++		if profile.Metadata.Name != tt.name || profile.Metadata.Namespace != "showroom-user1" {
++			t.Fatalf("unexpected profile identity for %s: %#v", tt.resource, profile.Metadata)
++		}
++		scheduling := profile.Spec["scheduling"].(map[string]any)
++		if scheduling["kueue"].(map[string]any)["localQueueName"] != "showroom-reserved" {
++			t.Fatalf("unexpected profile queue for %s: %#v", tt.resource, scheduling)
++		}
++		accelerator := profile.Spec["identifiers"].([]any)[2].(map[string]any)
++		if accelerator["identifier"] != tt.resource || accelerator["maxCount"] != tt.wantMax || accelerator["defaultCount"] != "1" {
++			t.Fatalf("unexpected accelerator for %s: %#v", tt.resource, accelerator)
++		}
++	}
++}
+diff --git a/pkg/kube/showroom_test.go b/pkg/kube/showroom_test.go
+new file mode 100644
+index 0000000..5cc033b
+--- /dev/null
++++ b/pkg/kube/showroom_test.go
+@@ -0,0 +1,126 @@
++package kube
++
++import (
++	"encoding/json"
++	"net/http"
++	"net/http/httptest"
++	"testing"
++
++	"github.com/eformat/gpu-booking-plugin/pkg/database"
++)
++
++type showroomTestTransport func(*http.Request) (*http.Response, error)
++
++func (f showroomTestTransport) RoundTrip(request *http.Request) (*http.Response, error) {
++	return f(request)
++}
++
++func TestShowroomInventory(t *testing.T) {
++	resources := []database.GPUResourceSpec{
++		{Type: "nvidia.com/gpu", Count: 8},
++		{Type: "nvidia.com/mig-1g.23gb", Count: 56},
++		{Type: "nvidia.com/mig-2g.47gb", Count: 16},
++		{Type: "nvidia.com/mig-3g.93gb", Count: 16},
++		{Type: "nvidia.com/mig-7g.189gb", Count: 8},
++	}
++	for _, count := range []int{1, 2, 5} {
++		if limits, err := showroomLimits(resources[:count]); err != nil || len(limits) != count {
++			t.Fatalf("supported inventory of %d resources rejected: %#v, %v", count, limits, err)
++		}
++	}
++	if _, err := showroomLimits(resources[:4]); err == nil {
++		t.Fatal("incomplete GB200 inventory accepted")
++	}
++	resources[4].Count = 7
++	if _, err := showroomLimits(resources); err == nil {
++		t.Fatal("GB200 inventory with the wrong size accepted")
++	}
++	resources[4] = resources[0]
++	if _, err := showroomLimits(resources); err == nil {
++		t.Fatal("inventory with a duplicate resource accepted")
++	}
++}
++
++func TestShowroomBudget(t *testing.T) {
++	t.Setenv("SHOWROOM_USER1", "alice")
++	t.Setenv("SHOWROOM_USER2", "bob")
++	const gpu, mig = "nvidia.com/gpu", "nvidia.com/mig-1g.23gb"
++	const mig2g, mig3g, mig7g = "nvidia.com/mig-2g.47gb", "nvidia.com/mig-3g.93gb", "nvidia.com/mig-7g.189gb"
++	limits := map[string]int{gpu: 8, mig: 56, mig2g: 16, mig3g: 16, mig7g: 8}
++	bookings := []userReservation{
++		{User: "alice", Resources: map[string]int{gpu: 4, mig2g: 2, mig3g: 3}},
++		{User: "bob", Resources: map[string]int{mig: 8, mig7g: 1}},
++		{User: "foreign", Resources: map[string]int{gpu: 20}},
++		{User: "default", IsSystem: true, Resources: map[string]int{mig: 80}},
++	}
++	plan, err := showroomPlan(limits, bookings)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if plan[showroomCohort][gpu] != 4 || plan[showroomCohort][mig] != 48 ||
++		plan[showroomQueue1][gpu] != 4 || plan[showroomQueue2][mig] != 8 {
++		t.Fatalf("wrong resource split: %#v", plan)
++	}
++	if plan[showroomQueue1][mig2g] != 2 || plan[showroomQueue1][mig3g] != 3 || plan[showroomQueue2][mig7g] != 1 {
++		t.Fatalf("wrong reservations for the additional MIG types: %#v", plan)
++	}
++	for resource, count := range limits {
++		if plan[showroomCohort][resource]+plan[showroomQueue1][resource]+plan[showroomQueue2][resource] != count {
++			t.Fatalf("reservation changed total quota for %s: %#v", resource, plan)
++		}
++	}
++	plan, err = showroomPlan(limits, nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	for resource, count := range limits {
++		if plan[showroomCohort][resource] != count || plan[showroomQueue1][resource] != 0 || plan[showroomQueue2][resource] != 0 {
++			t.Fatalf("canceling failed to restore quota for %s: %#v", resource, plan)
++		}
++	}
++	bookings[0].Resources[gpu] = 9
++	if _, err := showroomPlan(limits, bookings); err == nil {
++		t.Fatal("an excessive reservation was accepted")
++	}
++}
++
++func TestShowroomResourceVersionAndScope(t *testing.T) {
++	oldHost, oldToken, oldClient := k8sHost, k8sToken, k8sHTTPClient
++	t.Cleanup(func() {
++		k8sHost, k8sToken, k8sHTTPClient = oldHost, oldToken, oldClient
++	})
++	const initial = `{"metadata":{"labels":{"gpulab.example.com/lab":"showroom"},"resourceVersion":"123"},
++		"spec":{"resourceGroups":[{"flavors":[{"name":"showroom-l40s","resources":[
++			{"name":"cpu","nominalQuota":"4"},{"name":"nvidia.com/gpu","nominalQuota":"8"}]}]}]}}`
++	patches := 0
++	transport := showroomTestTransport(func(req *http.Request) (*http.Response, error) {
++		w := httptest.NewRecorder()
++		if req.URL.Path != showroomCohort {
++			t.Errorf("unexpected path %s", req.URL.Path)
++			w.WriteHeader(404)
++			return w.Result(), nil
++		}
++		if req.Method == http.MethodPatch {
++			patches++
++			var applied showroomQuotas
++			if err := json.NewDecoder(req.Body).Decode(&applied); err != nil || applied.Metadata.ResourceVersion != "123" {
++				t.Errorf("patch omitted resourceVersion: %s, %v", applied.Metadata.ResourceVersion, err)
++			}
++			_ = json.NewEncoder(w).Encode(applied)
++			return w.Result(), nil
++		}
++		_, _ = w.Write([]byte(initial))
++		return w.Result(), nil
++	})
++	k8sHost, k8sToken, k8sHTTPClient = "https://test.invalid", "test", &http.Client{Transport: transport}
++	target := &showroomQuotaTarget{path: showroomCohort, desired: map[string]int{"nvidia.com/gpu": 4}}
++	if err := target.load(); err != nil {
++		t.Fatal(err)
++	}
++	if err := target.apply(false); err != nil || patches != 0 {
++		t.Fatalf("increase phase changed a pending reduction: %v", err)
++	}
++	if err := target.apply(true); err != nil || patches != 1 {
++		t.Fatalf("expected exactly one reduction: %v", err)
++	}
++}

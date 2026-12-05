@@ -1,0 +1,106 @@
+# Showroom Module 1 Pods rendered from gpu-test-workloads chart 0.2.1.
+# Scope scheduling to the Showroom coexistence lab.
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: gpu-test
+  labels:
+    kueue.x-k8s.io/queue-name: showroom-unreserved
+    opendatahub.io/dashboard: 'true'
+  annotations:
+    openshift.io/required-scc: restricted-v2
+  namespace: showroom-user1
+spec:
+  restartPolicy: Never
+  containers:
+  - name: gpu-container
+    image: quay.io/rh-demos/kueue-fakegpu@sha256:9855f4c8500addf185360474184b9efdaf4384284779aa9173dcd70164a4ae6f
+    command:
+    - /bin/bash
+    - -c
+    - sleep inf
+    env:
+    - name: NODE_NAME
+      valueFrom:
+        fieldRef:
+          fieldPath: spec.nodeName
+    - name: POD_UUID
+      valueFrom:
+        fieldRef:
+          fieldPath: metadata.uid
+    resources:
+      limits:
+        nvidia.com/gpu: '1'
+      requests:
+        nvidia.com/gpu: '1'
+    securityContext:
+      allowPrivilegeEscalation: false
+      capabilities:
+        drop:
+        - ALL
+  nodeSelector:
+    gpulab.example.com/pool: showroom
+  tolerations:
+  - key: gpulab.example.com/pool
+    operator: Equal
+    value: showroom
+    effect: NoSchedule
+  automountServiceAccountToken: false
+  securityContext:
+    runAsNonRoot: true
+    seccompProfile:
+      type: RuntimeDefault
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: mig-test
+  labels:
+    kueue.x-k8s.io/queue-name: showroom-unreserved
+    opendatahub.io/dashboard: 'true'
+  annotations:
+    openshift.io/required-scc: restricted-v2
+  namespace: showroom-user1
+spec:
+  restartPolicy: Never
+  containers:
+  - name: gpu-container
+    image: quay.io/rh-demos/kueue-fakegpu@sha256:9855f4c8500addf185360474184b9efdaf4384284779aa9173dcd70164a4ae6f
+    command:
+    - /bin/bash
+    - -c
+    - sleep inf
+    env:
+    - name: NODE_NAME
+      valueFrom:
+        fieldRef:
+          fieldPath: spec.nodeName
+    - name: POD_UUID
+      valueFrom:
+        fieldRef:
+          fieldPath: metadata.uid
+    - name: RUNAI_NUM_OF_GPUS
+      value: '0.11979166666666667'
+    resources:
+      limits:
+        nvidia.com/mig-1g.23gb: '1'
+      requests:
+        nvidia.com/mig-1g.23gb: '1'
+    securityContext:
+      allowPrivilegeEscalation: false
+      capabilities:
+        drop:
+        - ALL
+  nodeSelector:
+    gpulab.example.com/pool: showroom
+  tolerations:
+  - key: gpulab.example.com/pool
+    operator: Equal
+    value: showroom
+    effect: NoSchedule
+  automountServiceAccountToken: false
+  securityContext:
+    runAsNonRoot: true
+    seccompProfile:
+      type: RuntimeDefault

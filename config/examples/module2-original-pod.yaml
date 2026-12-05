@@ -1,0 +1,52 @@
+# Original Showroom Module 2 workload, rendered from gpu-test-workloads 0.2.1.
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: gpu-test
+  labels:
+    kueue.x-k8s.io/queue-name: showroom-reserved
+    opendatahub.io/dashboard: 'true'
+  annotations:
+    openshift.io/required-scc: restricted-v2
+  namespace: showroom-user1
+spec:
+  restartPolicy: Never
+  containers:
+  - name: gpu-container
+    image: quay.io/rh-demos/kueue-fakegpu@sha256:9855f4c8500addf185360474184b9efdaf4384284779aa9173dcd70164a4ae6f
+    command:
+    - /bin/bash
+    - -c
+    - sleep inf
+    env:
+    - name: NODE_NAME
+      valueFrom:
+        fieldRef:
+          fieldPath: spec.nodeName
+    - name: POD_UUID
+      valueFrom:
+        fieldRef:
+          fieldPath: metadata.uid
+    resources:
+      limits:
+        nvidia.com/gpu: '6'
+      requests:
+        nvidia.com/gpu: '6'
+    securityContext:
+      allowPrivilegeEscalation: false
+      capabilities:
+        drop:
+        - ALL
+  nodeSelector:
+    gpulab.example.com/pool: showroom
+  tolerations:
+  - key: gpulab.example.com/pool
+    operator: Equal
+    value: showroom
+    effect: NoSchedule
+  automountServiceAccountToken: false
+  securityContext:
+    runAsNonRoot: true
+    seccompProfile:
+      type: RuntimeDefault

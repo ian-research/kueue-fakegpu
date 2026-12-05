@@ -1,0 +1,9 @@
+replicaCount: 1
+image:
+  repository: quay.io/rh-demos/kueue-fakegpu
+  tag: "showroom-gpu-config-coexist-f7d2aa6@sha256:61a6b9899e5a3ac693daa15f3519db5302d8a8ba52ee4bdcc567467b86539565"
+enablePlugin: false
+gpuOperatorNamespace: gpu-operator
+bookingPluginNamespace: showroom-booking
+tls:
+  enabled: true

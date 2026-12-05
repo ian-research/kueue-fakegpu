@@ -1,0 +1,66 @@
+# Showroom Module 5, rendered from gpu-test-workloads chart 0.2.1.
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: gpu-fake-gpu
+  labels:
+    kueue.x-k8s.io/queue-name: showroom-unreserved
+    opendatahub.io/dashboard: 'true'
+    gpulab.example.com/showroom-module: '5'
+  annotations:
+    openshift.io/required-scc: restricted-v2
+  namespace: showroom-user1
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: gpu-fake-gpu
+  template:
+    metadata:
+      labels:
+        app: gpu-fake-gpu
+        kueue.x-k8s.io/queue-name: showroom-unreserved
+        opendatahub.io/dashboard: 'true'
+        gpulab.example.com/showroom-module: '5'
+      annotations:
+        openshift.io/required-scc: restricted-v2
+    spec:
+      containers:
+      - name: gpu-container
+        image: quay.io/rh-demos/kueue-fakegpu@sha256:9855f4c8500addf185360474184b9efdaf4384284779aa9173dcd70164a4ae6f
+        command:
+        - /bin/bash
+        - -c
+        - sleep inf
+        env:
+        - name: NODE_NAME
+          valueFrom:
+            fieldRef:
+              fieldPath: spec.nodeName
+        - name: POD_UUID
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.uid
+        resources:
+          limits:
+            nvidia.com/gpu: '8'
+          requests:
+            nvidia.com/gpu: '8'
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+      nodeSelector:
+        gpulab.example.com/pool: showroom
+      tolerations:
+      - key: gpulab.example.com/pool
+        operator: Equal
+        value: showroom
+        effect: NoSchedule
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault

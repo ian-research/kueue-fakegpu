@@ -1,0 +1,51 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: showroom-booked-borrow-6
+  namespace: showroom-user1
+  labels:
+    kueue.x-k8s.io/queue-name: showroom-reserved
+    kueue.x-k8s.io/priority-class: showroom-standard
+spec:
+  suspend: true
+  backoffLimit: 0
+  ttlSecondsAfterFinished: 600
+  template:
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      nodeSelector:
+        gpulab.example.com/pool: showroom
+      tolerations:
+        - key: gpulab.example.com/pool
+          operator: Equal
+          value: showroom
+          effect: NoSchedule
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: hold-gpu
+          image: quay.io/rh-demos/kueue-fakegpu@sha256:ad46a275b07f104fed21342bb7c84928d966aaf1d3dd280e384f734b6db8ad8d
+          command: ["/usr/bin/sleep", "1800"]
+          env:
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+            - name: POD_UUID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.uid
+          resources:
+            requests:
+              cpu: 100m
+              memory: 64Mi
+              nvidia.com/gpu: "6"
+            limits:
+              nvidia.com/gpu: "6"
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]

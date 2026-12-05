@@ -1,0 +1,497 @@
+diff --git a/console-plugin/cmd/backend/main.go b/console-plugin/cmd/backend/main.go
+index f96fd03..0e838b1 100644
+--- a/console-plugin/cmd/backend/main.go
++++ b/console-plugin/cmd/backend/main.go
+@@ -6,7 +6,6 @@ import (
+ 	"log/slog"
+ 	"net/http"
+ 	"os"
+-	"strings"
+ 
+ 	"github.com/gorilla/mux"
+ 
+@@ -24,14 +23,15 @@ func main() {
+ 	certFile := envOr("TLS_CERT_FILE", "/var/serving-cert/tls.crt")
+ 	keyFile := envOr("TLS_KEY_FILE", "/var/serving-cert/tls.key")
+ 
+-	if strings.EqualFold(os.Getenv("DEV_MODE"), "true") {
+-		api.DevMode = true
+-		slog.Warn("DEV_MODE enabled — anonymous admin access granted")
++	nodeName := os.Getenv("SHOWROOM_NODE")
++	if nodeName == "" {
++		slog.Error("SHOWROOM_NODE must name the dedicated CPU worker")
++		os.Exit(1)
+ 	}
+-
+-	client, err := kube.NewClient(gpuNS, bookingNS)
++	client, err := kube.NewClient(gpuNS, bookingNS, nodeName)
+ 	if err != nil {
+-		slog.Warn("k8s client not available", "error", err)
++		slog.Error("k8s client not available", "error", err)
++		os.Exit(1)
+ 	}
+ 	api.KubeClient = client
+ 
+diff --git a/console-plugin/pkg/api/profiles.go b/console-plugin/pkg/api/profiles.go
+index 1143218..01793ef 100644
+--- a/console-plugin/pkg/api/profiles.go
++++ b/console-plugin/pkg/api/profiles.go
+@@ -170,8 +170,14 @@ var BuiltinProfiles = []GPUProfile{
+ }
+ 
+ func ProfilesHandler(w http.ResponseWriter, r *http.Request) {
++	profiles := []GPUProfile{}
++	for _, profile := range BuiltinProfiles {
++		if profile.ID == "l40s" || profile.ID == "gb200" {
++			profiles = append(profiles, profile)
++		}
++	}
+ 	JsonResponse(w, map[string]any{
+-		"profiles":    BuiltinProfiles,
++		"profiles":    profiles,
+ 		"migFamilies": MIGFamilies,
+ 	})
+ }
+diff --git a/console-plugin/pkg/kube/client.go b/console-plugin/pkg/kube/client.go
+index 5ccd37e..d051cf3 100644
+--- a/console-plugin/pkg/kube/client.go
++++ b/console-plugin/pkg/kube/client.go
+@@ -5,6 +5,7 @@ import (
+ 	"fmt"
+ 	"log/slog"
+ 	"strings"
++	"sync"
+ 	"time"
+ 
+ 	corev1 "k8s.io/api/core/v1"
+@@ -23,9 +24,11 @@ type Client struct {
+ 	dynamicClient dynamic.Interface
+ 	namespace     string
+ 	bookingNS     string
++	nodeName      string
++	deployMu      sync.Mutex
+ }
+ 
+-func NewClient(namespace, bookingNS string) (*Client, error) {
++func NewClient(namespace, bookingNS, nodeName string) (*Client, error) {
+ 	config, err := rest.InClusterConfig()
+ 	if err != nil {
+ 		return nil, fmt.Errorf("in-cluster config: %w", err)
+@@ -38,7 +41,7 @@ func NewClient(namespace, bookingNS string) (*Client, error) {
+ 	if err != nil {
+ 		return nil, fmt.Errorf("dynamic client: %w", err)
+ 	}
+-	return &Client{clientset: cs, dynamicClient: dynClient, namespace: namespace, bookingNS: bookingNS}, nil
++	return &Client{clientset: cs, dynamicClient: dynClient, namespace: namespace, bookingNS: bookingNS, nodeName: nodeName}, nil
+ }
+ 
+ type DeployRequest struct {
+@@ -86,18 +89,92 @@ func (c *Client) GetCurrentConfig(ctx context.Context) (*DeployRequest, error) {
+ }
+ 
+ func (c *Client) Deploy(ctx context.Context, req *DeployRequest) *DeployResult {
+-	result := &DeployResult{}
++	c.deployMu.Lock()
++	defer c.deployMu.Unlock()
+ 
+-	result.Steps = append(result.Steps, c.persistSelection(ctx, req))
+-	result.Steps = append(result.Steps, c.updateTopology(ctx, req))
+-	result.Steps = append(result.Steps, c.labelNodes(ctx, req))
+-	result.Steps = append(result.Steps, c.restartWorkloads(ctx))
+-	result.Steps = append(result.Steps, c.updateKueueResources(ctx, req))
+-	//result.Steps = append(result.Steps, c.rolloutRestartBookingPlugin(ctx))
++	result := &DeployResult{}
++	if err := c.validateProfile(req); err != nil {
++		result.Steps = append(result.Steps, StepResult{Step: "validate", Status: "error", Message: err.Error()})
++		return result
++	}
++	if _, err := c.labNode(ctx); err != nil {
++		result.Steps = append(result.Steps, StepResult{Step: "node", Status: "error", Message: err.Error()})
++		return result
++	}
+ 
++	steps := []func() StepResult{
++		func() StepResult { return c.updateTopology(ctx, req) },
++		func() StepResult { return c.restartWorkloads(ctx) },
++		func() StepResult { return c.persistSelection(ctx, req) },
++	}
++	for _, step := range steps {
++		outcome := step()
++		result.Steps = append(result.Steps, outcome)
++		if outcome.Status != "ok" {
++			break
++		}
++	}
+ 	return result
+ }
+ 
++func (c *Client) validateProfile(req *DeployRequest) error {
++	if len(req.TargetNodes) != 1 || req.TargetNodes[0] != c.nodeName || req.GPUCount != 8 {
++		return fmt.Errorf("select the enrolled worker and a built-in 8-GPU profile")
++	}
++	if req.Profile == "l40s" && req.GPUProduct == "NVIDIA-L40S" && req.GPUMemory == 49152 &&
++		req.MIGStrategy == "none" && len(req.MIGSlices) == 0 {
++		return nil
++	}
++	if req.Profile != "gb200" || req.GPUProduct != "NVIDIA-GB200-NVL" || req.GPUMemory != 196608 ||
++		req.MIGStrategy != "mixed" {
++		return fmt.Errorf("this deployment supports the built-in L40S and GB200 profiles")
++	}
++	expected := map[string]int{
++		"nvidia.com/mig-1g.23gb":  56,
++		"nvidia.com/mig-2g.47gb":  16,
++		"nvidia.com/mig-3g.93gb":  16,
++		"nvidia.com/mig-7g.189gb": 8,
++	}
++	for _, slice := range req.MIGSlices {
++		if expected[slice.Name] != slice.Count || slice.Count <= 0 {
++			return fmt.Errorf("use the built-in GB200 MIG slice counts")
++		}
++		delete(expected, slice.Name)
++	}
++	if len(expected) != 0 {
++		return fmt.Errorf("use the built-in GB200 MIG slice counts")
++	}
++	return nil
++}
++
++const poolLabel = "gpulab.example.com/pool"
++
++func (c *Client) labNode(ctx context.Context) (*corev1.Node, error) {
++	node, err := c.clientset.CoreV1().Nodes().Get(ctx, c.nodeName, metav1.GetOptions{})
++	if err != nil {
++		return nil, err
++	}
++	_, worker := node.Labels["node-role.kubernetes.io/worker"]
++	_, master := node.Labels["node-role.kubernetes.io/master"]
++	_, controlPlane := node.Labels["node-role.kubernetes.io/control-plane"]
++	if !worker || master || controlPlane || node.Labels[poolLabel] != "showroom" ||
++		node.Labels["nvidia.com/gpu.deploy.operands"] != "false" {
++		return nil, fmt.Errorf("node is not enrolled for the Showroom CPU pool")
++	}
++	for key, value := range node.Labels {
++		if value == "true" && strings.HasPrefix(key, "feature.node.kubernetes.io/pci-") &&
++			strings.Contains(key, "10de") && strings.HasSuffix(key, ".present") {
++			return nil, fmt.Errorf("node reports a physical NVIDIA PCI device")
++		}
++	}
++	for _, taint := range node.Spec.Taints {
++		if taint.Key == poolLabel && taint.Value == "showroom" && taint.Effect == corev1.TaintEffectNoSchedule {
++			return node, nil
++		}
++	}
++	return nil, fmt.Errorf("node is missing the Showroom NoSchedule taint")
++}
++
+ func (c *Client) persistSelection(ctx context.Context, req *DeployRequest) StepResult {
+ 	data, _ := yaml.Marshal(req)
+ 	cm := &corev1.ConfigMap{
+@@ -178,178 +255,22 @@ func buildTopologyYAML(req *DeployRequest) string {
+ 		}
+ 	}
+ 	tc := topologyConfig{
+-		NodePools:        map[string]nodePool{"default": pool},
+-		NodePoolLabelKey: "run.ai/simulated-gpu-node-pool",
++		NodePools:        map[string]nodePool{"showroom": pool},
++		NodePoolLabelKey: poolLabel,
+ 		MIGStrategy:      req.MIGStrategy,
+ 	}
+ 	out, _ := yaml.Marshal(tc)
+ 	return string(out)
+ }
+ 
+-func (c *Client) labelNodes(ctx context.Context, req *DeployRequest) StepResult {
+-	nodes, err := c.clientset.CoreV1().Nodes().List(ctx, metav1.ListOptions{
+-		LabelSelector: "node-role.kubernetes.io/worker",
+-	})
+-	if err != nil {
+-		slog.Error("list nodes failed", "error", err)
+-		return StepResult{Step: "label-nodes", Status: "error", Message: err.Error()}
+-	}
+-
+-	targetSet := map[string]bool{}
+-	for _, name := range req.TargetNodes {
+-		targetSet[name] = true
+-	}
+-	hasTargets := len(targetSet) > 0
+-
+-	migEnabled := req.MIGStrategy == "mixed" && len(req.MIGSlices) > 0
+-	var migAnnotation string
+-	if migEnabled {
+-		migAnnotation = buildMIGAnnotation(req)
+-	}
+-
+-	var errors []string
+-	labeled := 0
+-	unlabeled := 0
+-	for _, node := range nodes.Items {
+-		if hasTargets && !targetSet[node.Name] {
+-			if _, hasPool := node.Labels["run.ai/simulated-gpu-node-pool"]; hasPool {
+-				if err := c.unlabelNode(ctx, &node); err != nil {
+-					errors = append(errors, fmt.Sprintf("unlabel %s: %v", node.Name, err))
+-				} else {
+-					unlabeled++
+-				}
+-			}
+-			continue
+-		}
+-		if err := c.labelNode(ctx, &node, migEnabled, migAnnotation); err != nil {
+-			errors = append(errors, fmt.Sprintf("%s: %v", node.Name, err))
+-		} else {
+-			labeled++
+-		}
+-	}
+-	if len(errors) > 0 {
+-		return StepResult{Step: "label-nodes", Status: "error", Message: strings.Join(errors, "; ")}
+-	}
+-	msg := fmt.Sprintf("%d nodes labeled", labeled)
+-	if unlabeled > 0 {
+-		msg += fmt.Sprintf(", %d unlabeled", unlabeled)
+-	}
+-	return StepResult{Step: "label-nodes", Status: "ok", Message: msg}
+-}
+-
+-func (c *Client) labelNode(ctx context.Context, node *corev1.Node, migEnabled bool, migAnnotation string) error {
+-	var patchJSON string
+-	if migEnabled {
+-		escaped := strings.ReplaceAll(migAnnotation, `"`, `\"`)
+-		escaped = strings.ReplaceAll(escaped, "\n", `\n`)
+-		patchJSON = fmt.Sprintf(`{"metadata":{"labels":{"run.ai/simulated-gpu-node-pool":"default","node-role.kubernetes.io/runai-dynamic-mig":"true"},"annotations":{"run.ai/mig.config":"%s"}}}`, escaped)
+-	} else {
+-		patchJSON = `{"metadata":{"labels":{"run.ai/simulated-gpu-node-pool":"default","node-role.kubernetes.io/runai-dynamic-mig":null},"annotations":{"run.ai/mig.config":null}}}`
+-	}
+-	_, err := c.clientset.CoreV1().Nodes().Patch(ctx, node.Name, types.StrategicMergePatchType, []byte(patchJSON), metav1.PatchOptions{})
+-	return err
+-}
+-
+-func (c *Client) unlabelNode(ctx context.Context, node *corev1.Node) error {
+-	patchJSON := `{"metadata":{"labels":{"run.ai/simulated-gpu-node-pool":null,"node-role.kubernetes.io/runai-dynamic-mig":null},"annotations":{"run.ai/mig.config":null}}}`
+-	_, err := c.clientset.CoreV1().Nodes().Patch(ctx, node.Name, types.StrategicMergePatchType, []byte(patchJSON), metav1.PatchOptions{})
+-	return err
+-}
+-
+-type migConfig struct {
+-	Version    string           `yaml:"version"`
+-	MIGConfigs migConfigConfigs `yaml:"mig-configs"`
+-}
+-
+-type migConfigConfigs struct {
+-	Selected []migDeviceConfig `yaml:"selected"`
+-}
+-
+-type migDeviceConfig struct {
+-	Devices    []string    `yaml:"devices"`
+-	MIGEnabled bool        `yaml:"mig-enabled"`
+-	MIGDevices []migDevice `yaml:"mig-devices"`
+-}
+-
+-type migDevice struct {
+-	Name     string `yaml:"name"`
+-	Position int    `yaml:"position"`
+-	Size     int    `yaml:"size"`
+-}
+-
+-func buildMIGAnnotation(req *DeployRequest) string {
+-	devices := buildMIGDeviceLayout(req.MIGSlices)
+-
+-	var selected []migDeviceConfig
+-	for i := 0; i < req.GPUCount; i++ {
+-		selected = append(selected, migDeviceConfig{
+-			Devices:    []string{fmt.Sprintf("%d", i)},
+-			MIGEnabled: true,
+-			MIGDevices: devices,
+-		})
+-	}
+-
+-	cfg := migConfig{
+-		Version:    "v1",
+-		MIGConfigs: migConfigConfigs{Selected: selected},
+-	}
+-	out, _ := yaml.Marshal(cfg)
+-	return string(out)
+-}
+-
+-func buildMIGDeviceLayout(slices []MIGSlice) []migDevice {
+-	var devices []migDevice
+-	pos := 0
+-	for _, s := range slices {
+-		if s.Count <= 0 {
+-			continue
+-		}
+-		sliceName := strings.TrimPrefix(s.Name, "nvidia.com/mig-")
+-		size := migSliceSize(sliceName)
+-		perDevice := s.Count / 8
+-		if perDevice < 1 {
+-			perDevice = 1
+-		}
+-		for i := 0; i < perDevice; i++ {
+-			devices = append(devices, migDevice{
+-				Name:     sliceName,
+-				Position: pos,
+-				Size:     size,
+-			})
+-			pos += size
+-		}
+-	}
+-	return devices
+-}
+-
+-func migSliceSize(name string) int {
+-	if strings.HasPrefix(name, "7g.") {
+-		return 7
+-	}
+-	if strings.HasPrefix(name, "4g.") {
+-		return 4
+-	}
+-	if strings.HasPrefix(name, "3g.") {
+-		return 3
+-	}
+-	if strings.HasPrefix(name, "2g.") {
+-		return 2
+-	}
+-	return 1
+-}
+-
+ func (c *Client) restartWorkloads(ctx context.Context) StepResult {
+-	// Delete per-node topology ConfigMaps so status-updater regenerates them from the updated topology
+-	cmList, err := c.clientset.CoreV1().ConfigMaps(c.namespace).List(ctx, metav1.ListOptions{})
+-	if err == nil {
+-		for _, cm := range cmList.Items {
+-			if strings.HasPrefix(cm.Name, "topology-") {
+-				c.clientset.CoreV1().ConfigMaps(c.namespace).Delete(ctx, cm.Name, metav1.DeleteOptions{})
+-			}
+-		}
++	topologyName := "topology-" + c.nodeName
++	if err := c.clientset.CoreV1().ConfigMaps(c.namespace).Delete(ctx, topologyName, metav1.DeleteOptions{}); err != nil &&
++		!apierrors.IsNotFound(err) {
++		return StepResult{Step: "restart", Status: "error", Message: err.Error()}
+ 	}
+ 
+-	restartAnnotation := fmt.Sprintf(`{"spec":{"template":{"metadata":{"annotations":{"kubectl.kubernetes.io/restartedAt":"%s"}}}}}`, time.Now().Format(time.RFC3339))
++	restartAnnotation := fmt.Sprintf(`{"spec":{"template":{"metadata":{"annotations":{"kubectl.kubernetes.io/restartedAt":"%s"}}}}}`, time.Now().Format(time.RFC3339Nano))
+ 
+ 	deployments := []string{"status-updater", "topology-server"}
+ 	daemonsets := []string{"device-plugin", "nvidia-dcgm-exporter"}
+@@ -374,7 +295,7 @@ func (c *Client) restartWorkloads(ctx context.Context) StepResult {
+ }
+ 
+ type ClusterStatus struct {
+-	Nodes       []NodeStatus `json:"nodes"`
++	Nodes       []NodeStatus     `json:"nodes"`
+ 	Deployments []WorkloadStatus `json:"deployments"`
+ 	DaemonSets  []WorkloadStatus `json:"daemonSets"`
+ }
+@@ -387,35 +308,30 @@ type NodeStatus struct {
+ }
+ 
+ type WorkloadStatus struct {
+-	Name     string `json:"name"`
+-	Ready    int32  `json:"ready"`
+-	Desired  int32  `json:"desired"`
++	Name    string `json:"name"`
++	Ready   int32  `json:"ready"`
++	Desired int32  `json:"desired"`
+ }
+ 
+ func (c *Client) GetStatus(ctx context.Context) (*ClusterStatus, error) {
+ 	status := &ClusterStatus{}
+ 
+-	nodes, err := c.clientset.CoreV1().Nodes().List(ctx, metav1.ListOptions{
+-		LabelSelector: "node-role.kubernetes.io/worker",
+-	})
++	node, err := c.labNode(ctx)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	for _, n := range nodes.Items {
+-		ready := false
+-		for _, cond := range n.Status.Conditions {
+-			if cond.Type == corev1.NodeReady && cond.Status == corev1.ConditionTrue {
+-				ready = true
+-			}
++	nodeStatus := NodeStatus{Name: node.Name, GPUPool: node.Labels[poolLabel]}
++	for _, condition := range node.Status.Conditions {
++		if condition.Type == corev1.NodeReady && condition.Status == corev1.ConditionTrue {
++			nodeStatus.Ready = true
++		}
++	}
++	for name, quantity := range node.Status.Allocatable {
++		if strings.HasPrefix(string(name), "nvidia.com/mig-") && !quantity.IsZero() {
++			nodeStatus.MIGEnabled = true
+ 		}
+-		_, migEnabled := n.Labels["node-role.kubernetes.io/runai-dynamic-mig"]
+-		status.Nodes = append(status.Nodes, NodeStatus{
+-			Name:       n.Name,
+-			Ready:      ready,
+-			GPUPool:    n.Labels["run.ai/simulated-gpu-node-pool"],
+-			MIGEnabled: migEnabled,
+-		})
+ 	}
++	status.Nodes = []NodeStatus{nodeStatus}
+ 
+ 	deps, err := c.clientset.AppsV1().Deployments(c.namespace).List(ctx, metav1.ListOptions{})
+ 	if err == nil {
+@@ -423,7 +339,7 @@ func (c *Client) GetStatus(ctx context.Context) (*ClusterStatus, error) {
+ 			status.Deployments = append(status.Deployments, WorkloadStatus{
+ 				Name:    d.Name,
+ 				Ready:   d.Status.ReadyReplicas,
+-				Desired: *d.Spec.Replicas,
++				Desired: d.Status.Replicas,
+ 			})
+ 		}
+ 	}
+diff --git a/console-plugin/pkg/kube/showroom_test.go b/console-plugin/pkg/kube/showroom_test.go
+new file mode 100644
+index 0000000..dee11f1
+--- /dev/null
++++ b/console-plugin/pkg/kube/showroom_test.go
+@@ -0,0 +1,49 @@
++package kube
++
++import (
++	"strings"
++	"testing"
++)
++
++func TestValidateShowroomProfile(t *testing.T) {
++	client := &Client{nodeName: "cpu-worker"}
++	l40s := DeployRequest{
++		Profile: "l40s", GPUProduct: "NVIDIA-L40S", GPUCount: 8, GPUMemory: 49152,
++		MIGStrategy: "none", TargetNodes: []string{"cpu-worker"},
++	}
++	gb200 := DeployRequest{
++		Profile: "gb200", GPUProduct: "NVIDIA-GB200-NVL", GPUCount: 8, GPUMemory: 196608,
++		MIGStrategy: "mixed", TargetNodes: []string{"cpu-worker"},
++		MIGSlices: []MIGSlice{
++			{Name: "nvidia.com/mig-1g.23gb", Count: 56},
++			{Name: "nvidia.com/mig-2g.47gb", Count: 16},
++			{Name: "nvidia.com/mig-3g.93gb", Count: 16},
++			{Name: "nvidia.com/mig-7g.189gb", Count: 8},
++		},
++	}
++	for _, request := range []DeployRequest{l40s, gb200} {
++		if err := client.validateProfile(&request); err != nil {
++			t.Fatalf("valid %s profile: %v", request.Profile, err)
++		}
++	}
++	for _, target := range [][]string{nil, {"gpu-worker"}, {"cpu-worker", "gpu-worker"}} {
++		request := l40s
++		request.TargetNodes = target
++		if client.validateProfile(&request) == nil {
++			t.Fatalf("accepted unexpected target %v", target)
++		}
++	}
++	gb200.MIGSlices[0].Count = 57
++	if client.validateProfile(&gb200) == nil {
++		t.Fatal("accepted a GPU count outside the tested envelope")
++	}
++}
++
++func TestShowroomTopologySelector(t *testing.T) {
++	request := DeployRequest{GPUProduct: "NVIDIA-L40S", GPUCount: 8, GPUMemory: 49152, MIGStrategy: "none"}
++	topology := buildTopologyYAML(&request)
++	if !strings.Contains(topology, "nodePoolLabelKey: gpulab.example.com/pool") ||
++		!strings.Contains(topology, "    showroom:") || strings.Contains(topology, "simulated-gpu-node-pool") {
++		t.Fatalf("topology selects an unexpected pool:\n%s", topology)
++	}
++}

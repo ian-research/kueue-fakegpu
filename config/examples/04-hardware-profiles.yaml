@@ -1,0 +1,100 @@
+apiVersion: infrastructure.opendatahub.io/v1
+kind: HardwareProfile
+metadata:
+  name: showroom-workbench-cpu
+  namespace: showroom-user1
+  annotations:
+    opendatahub.io/display-name: Showroom Workbench CPU
+    opendatahub.io/description: One CPU-only workbench in the Showroom queue.
+    opendatahub.io/disabled: "false"
+    opendatahub.io/dashboard-feature-visibility: "[]"
+spec:
+  identifiers:
+    - identifier: cpu
+      displayName: CPU
+      resourceType: CPU
+      minCount: "1"
+      defaultCount: "1"
+      maxCount: "1"
+    - identifier: memory
+      displayName: Memory
+      resourceType: Memory
+      minCount: 2Gi
+      defaultCount: 2Gi
+      maxCount: 2Gi
+  scheduling:
+    type: Queue
+    kueue:
+      localQueueName: showroom-workbench
+---
+apiVersion: infrastructure.opendatahub.io/v1
+kind: HardwareProfile
+metadata:
+  name: showroom-workbench-gpu
+  namespace: showroom-user2
+  annotations:
+    opendatahub.io/display-name: Showroom Simulated GPU
+    opendatahub.io/description: One simulated GPU borrowed from the Showroom cohort.
+    opendatahub.io/disabled: "false"
+    opendatahub.io/dashboard-feature-visibility: "[]"
+spec:
+  identifiers:
+    - identifier: cpu
+      displayName: CPU
+      resourceType: CPU
+      minCount: 250m
+      defaultCount: 500m
+      maxCount: 750m
+    - identifier: memory
+      displayName: Memory
+      resourceType: Memory
+      minCount: 2Gi
+      defaultCount: 2Gi
+      maxCount: 2Gi
+    - identifier: nvidia.com/gpu
+      displayName: Simulated NVIDIA GPU
+      resourceType: Accelerator
+      minCount: "1"
+      defaultCount: "1"
+      maxCount: "1"
+  scheduling:
+    type: Queue
+    kueue:
+      localQueueName: showroom-workbench-gpu
+---
+apiVersion: infrastructure.opendatahub.io/v1
+kind: HardwareProfile
+metadata:
+  name: unreserved-gpu
+  namespace: showroom-user1
+  labels:
+    gpulab.example.com/lab: showroom
+  annotations:
+    opendatahub.io/display-name: Unreserved GPU
+    opendatahub.io/description: One simulated GPU borrowed from the Showroom cohort.
+    opendatahub.io/disabled: "false"
+    opendatahub.io/dashboard-feature-visibility: "[]"
+spec:
+  identifiers:
+    - identifier: cpu
+      displayName: CPU
+      resourceType: CPU
+      minCount: 250m
+      defaultCount: 500m
+      maxCount: "2"
+    - identifier: memory
+      displayName: Memory
+      resourceType: Memory
+      minCount: 256Mi
+      defaultCount: 2Gi
+      maxCount: 4Gi
+    - identifier: nvidia.com/gpu
+      displayName: Simulated NVIDIA GPU
+      resourceType: Accelerator
+      minCount: "1"
+      defaultCount: "1"
+      maxCount: "1"
+  scheduling:
+    type: Queue
+    kueue:
+      localQueueName: showroom-unreserved

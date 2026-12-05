@@ -1,0 +1,283 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: showroom-user1
+  labels:
+    gpulab.example.com/lab: showroom
+    kueue.openshift.io/managed: "true"
+    opendatahub.io/dashboard: "true"
+  annotations:
+    openshift.io/display-name: showroom-user1
+    openshift.io/node-selector: gpulab.example.com/pool=showroom
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: showroom-user2
+  labels:
+    gpulab.example.com/lab: showroom
+    kueue.openshift.io/managed: "true"
+    opendatahub.io/dashboard: "true"
+  annotations:
+    openshift.io/display-name: showroom-user2
+    openshift.io/node-selector: gpulab.example.com/pool=showroom
+---
+apiVersion: kueue.x-k8s.io/v1beta2
+kind: ResourceFlavor
+metadata:
+  name: showroom-l40s
+spec:
+  nodeLabels:
+    gpulab.example.com/pool: showroom
+  tolerations:
+    - key: gpulab.example.com/pool
+      operator: Equal
+      value: showroom
+      effect: NoSchedule
+---
+apiVersion: kueue.x-k8s.io/v1beta2
+kind: Cohort
+metadata:
+  name: showroom-gpu
+  labels:
+    gpulab.example.com/lab: showroom
+spec:
+  resourceGroups:
+    - coveredResources: [cpu, memory, nvidia.com/gpu]
+      flavors:
+        - name: showroom-l40s
+          resources:
+            - name: cpu
+              nominalQuota: "4"
+            - name: memory
+              nominalQuota: 8Gi
+            - name: nvidia.com/gpu
+              # The reserved queue contributes one more lendable GPU to the total.
+              nominalQuota: "7"
+---
+apiVersion: kueue.x-k8s.io/v1beta2
+kind: ClusterQueue
+metadata:
+  name: showroom-unreserved
+spec:
+  cohortName: showroom-gpu
+  namespaceSelector:
+    matchExpressions:
+      - key: kubernetes.io/metadata.name
+        operator: In
+        values: [showroom-user1, showroom-user2]
+  preemption:
+    reclaimWithinCohort: Never
+    withinClusterQueue: Never
+  resourceGroups:
+    - coveredResources: [cpu, memory, nvidia.com/gpu]
+      flavors:
+        - name: showroom-l40s
+          resources:
+            - name: cpu
+              nominalQuota: "0"
+            - name: memory
+              nominalQuota: "0"
+            - name: nvidia.com/gpu
+              nominalQuota: "0"
+---
+apiVersion: kueue.x-k8s.io/v1beta2
+kind: ClusterQueue
+metadata:
+  name: showroom-reserved
+  labels:
+    gpulab.example.com/lab: showroom
+spec:
+  cohortName: showroom-gpu
+  namespaceSelector:
+    matchLabels:
+      kubernetes.io/metadata.name: showroom-user2
+  preemption:
+    reclaimWithinCohort: Any
+    withinClusterQueue: Never
+  resourceGroups:
+    - coveredResources: [cpu, memory, nvidia.com/gpu]
+      flavors:
+        - name: showroom-l40s
+          resources:
+            - name: cpu
+              nominalQuota: "1"
+              borrowingLimit: "0"
+            - name: memory
+              nominalQuota: 3Gi
+              borrowingLimit: "0"
+            - name: nvidia.com/gpu
+              nominalQuota: "1"
+              borrowingLimit: "0"
+---
+apiVersion: kueue.x-k8s.io/v1beta2
+kind: ClusterQueue
+metadata:
+  name: showroom-reserved-user1
+  labels:
+    gpulab.example.com/lab: showroom
+spec:
+  cohortName: showroom-gpu
+  namespaceSelector:
+    matchLabels:
+      kubernetes.io/metadata.name: showroom-user1
+  preemption:
+    reclaimWithinCohort: Never
+    withinClusterQueue: Never
+  resourceGroups:
+    - coveredResources: [cpu, memory, nvidia.com/gpu]
+      flavors:
+        - name: showroom-l40s
+          resources:
+            - name: cpu
+              nominalQuota: "0"
+            - name: memory
+              nominalQuota: "0"
+            - name: nvidia.com/gpu
+              nominalQuota: "0"
+---
+apiVersion: kueue.x-k8s.io/v1beta2
+kind: ClusterQueue
+metadata:
+  name: showroom-priority
+spec:
+  cohortName: showroom-gpu
+  namespaceSelector:
+    matchLabels:
+      kubernetes.io/metadata.name: showroom-user2
+  preemption:
+    borrowWithinCohort:
+      policy: LowerPriority
+      maxPriorityThreshold: 50
+    # Kueue requires a reclaim policy when enabling borrowing preemption.
+    reclaimWithinCohort: LowerPriority
+    withinClusterQueue: Never
+  resourceGroups:
+    - coveredResources: [cpu, memory, nvidia.com/gpu]
+      flavors:
+        - name: showroom-l40s
+          resources:
+            - name: cpu
+              nominalQuota: "0"
+            - name: memory
+              nominalQuota: "0"
+            - name: nvidia.com/gpu
+              nominalQuota: "0"
+---
+apiVersion: kueue.x-k8s.io/v1beta2
+kind: ClusterQueue
+metadata:
+  name: showroom-workbench
+spec:
+  namespaceSelector:
+    matchLabels:
+      kubernetes.io/metadata.name: showroom-user1
+  preemption:
+    withinClusterQueue: Never
+  resourceGroups:
+    - coveredResources: [cpu, memory, pods]
+      flavors:
+        - name: showroom-l40s
+          resources:
+            - name: cpu
+              nominalQuota: "2"
+            - name: memory
+              nominalQuota: 6Gi
+            - name: pods
+              nominalQuota: "1"
+---
+apiVersion: kueue.x-k8s.io/v1beta2
+kind: ClusterQueue
+metadata:
+  name: showroom-workbench-gpu
+spec:
+  cohortName: showroom-gpu
+  namespaceSelector:
+    matchLabels:
+      kubernetes.io/metadata.name: showroom-user2
+  preemption:
+    reclaimWithinCohort: Never
+    withinClusterQueue: Never
+  resourceGroups:
+    - coveredResources: [cpu, memory, pods, nvidia.com/gpu]
+      flavors:
+        - name: showroom-l40s
+          resources:
+            - name: cpu
+              nominalQuota: "0"
+            - name: memory
+              nominalQuota: "0"
+            - name: pods
+              nominalQuota: "1"
+            - name: nvidia.com/gpu
+              nominalQuota: "0"
+---
+apiVersion: kueue.x-k8s.io/v1beta2
+kind: WorkloadPriorityClass
+metadata:
+  name: showroom-standard
+value: 10
+description: Standard Showroom workload priority.
+---
+apiVersion: kueue.x-k8s.io/v1beta2
+kind: WorkloadPriorityClass
+metadata:
+  name: showroom-high
+value: 100
+description: High Showroom workload priority for borrowing preemption.
+---
+apiVersion: kueue.x-k8s.io/v1beta2
+kind: LocalQueue
+metadata:
+  name: showroom-unreserved
+  namespace: showroom-user1
+spec:
+  clusterQueue: showroom-unreserved
+---
+apiVersion: kueue.x-k8s.io/v1beta2
+kind: LocalQueue
+metadata:
+  name: showroom-unreserved
+  namespace: showroom-user2
+spec:
+  clusterQueue: showroom-unreserved
+---
+apiVersion: kueue.x-k8s.io/v1beta2
+kind: LocalQueue
+metadata:
+  name: showroom-reserved
+  namespace: showroom-user2
+spec:
+  clusterQueue: showroom-reserved
+---
+apiVersion: kueue.x-k8s.io/v1beta2
+kind: LocalQueue
+metadata:
+  name: showroom-reserved
+  namespace: showroom-user1
+spec:
+  clusterQueue: showroom-reserved-user1
+---
+apiVersion: kueue.x-k8s.io/v1beta2
+kind: LocalQueue
+metadata:
+  name: showroom-priority
+  namespace: showroom-user2
+spec:
+  clusterQueue: showroom-priority
+---
+apiVersion: kueue.x-k8s.io/v1beta2
+kind: LocalQueue
+metadata:
+  name: showroom-workbench
+  namespace: showroom-user1
+spec:
+  clusterQueue: showroom-workbench
+---
+apiVersion: kueue.x-k8s.io/v1beta2
+kind: LocalQueue
+metadata:
+  name: showroom-workbench-gpu
+  namespace: showroom-user2
+spec:
+  clusterQueue: showroom-workbench-gpu

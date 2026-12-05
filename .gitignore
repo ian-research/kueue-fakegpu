@@ -1,0 +1,7 @@
+.upstream
+.upstream.*
+.venv/
+__pycache__/
+.DS_Store
+*.oci.tar
+kubeconfig

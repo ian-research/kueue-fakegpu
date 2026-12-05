@@ -1,0 +1,56 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: showroom-gpu-deployment
+  namespace: showroom-user1
+  labels:
+    kueue.x-k8s.io/queue-name: showroom-unreserved
+    kueue.x-k8s.io/priority-class: showroom-standard
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: showroom-gpu-deployment
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: showroom-gpu-deployment
+    spec:
+      automountServiceAccountToken: false
+      nodeSelector:
+        gpulab.example.com/pool: showroom
+      tolerations:
+        - key: gpulab.example.com/pool
+          operator: Equal
+          value: showroom
+          effect: NoSchedule
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: hold-gpu
+          image: quay.io/rh-demos/kueue-fakegpu@sha256:ad46a275b07f104fed21342bb7c84928d966aaf1d3dd280e384f734b6db8ad8d
+          command: ["/usr/bin/sleep", "infinity"]
+          env:
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+            - name: POD_UUID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.uid
+          resources:
+            requests:
+              cpu: 100m
+              memory: 64Mi
+              nvidia.com/gpu: "8"
+            limits:
+              nvidia.com/gpu: "8"
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]

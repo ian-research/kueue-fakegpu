@@ -1,0 +1,29 @@
+# Resource weights use each slice’s nominal memory divided by the full GPU’s 192 GiB.
+# Shares normalize GPU-equivalent weights across the simulator’s advertised inventory.
+gpuConfig:
+  resources:
+    - name: NVIDIA GB200 NVL Full GPU
+      type: nvidia.com/gpu
+      count: 8
+      share: 0.029197080291970802
+      gpuEquivalent: 1
+    - name: MIG 7g.189gb
+      type: nvidia.com/mig-7g.189gb
+      count: 8
+      share: 0.02874087591240876
+      gpuEquivalent: 0.984375
+    - name: MIG 3g.93gb
+      type: nvidia.com/mig-3g.93gb
+      count: 16
+      share: 0.014142335766423358
+      gpuEquivalent: 0.484375
+    - name: MIG 2g.47gb
+      type: nvidia.com/mig-2g.47gb
+      count: 16
+      share: 0.007147201946472019
+      gpuEquivalent: 0.24479166666666666
+    - name: MIG 1g.23gb
+      type: nvidia.com/mig-1g.23gb
+      count: 56
+      share: 0.003497566909975669
+      gpuEquivalent: 0.11979166666666667

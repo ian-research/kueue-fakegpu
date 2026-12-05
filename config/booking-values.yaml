@@ -1,0 +1,20 @@
+replicaCount: 1
+image:
+  repository: quay.io/rh-demos/kueue-fakegpu
+  tag: "showroom-gpu-booking-coexist-82e8918@sha256:7da96893a1fdbc41917c7d3ef19770edc16e899ee18e257d0f5068a3d275535a"
+enablePlugin: false
+gpuDiscovery:
+  enabled: false
+kueue:
+  syncEnabled: false
+tls:
+  enabled: true
+gpuConfig:
+  totalCpu: 5
+  totalMemory: 11
+  resources:
+    - name: NVIDIA L40S Full GPU
+      type: nvidia.com/gpu
+      count: 8
+      share: 0.125
+      gpuEquivalent: 1

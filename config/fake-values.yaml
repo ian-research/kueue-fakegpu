@@ -1,0 +1,75 @@
+# Values for the Showroom automation repository's vendored chart 0.0.80.
+# Install the chart directly so the original all-worker labeling Job is excluded.
+environment:
+  openshift: false
+
+gpuOperator:
+  enabled: false
+
+runtimeClass:
+  enabled: false
+
+devicePlugin:
+  enabled: true
+  image:
+    repository: quay.io/rh-demos/kueue-fakegpu
+    tag: "fake-gpu-device-plugin-ff9c0e9@sha256:2d440cd971a2ca23873d8a4a53414b22e8b4a23ecf05bbabefe0e2072cd9b55a"
+    pullPolicy: IfNotPresent
+
+statusUpdater:
+  enabled: true
+  disableNodeLabeling: true
+  podPatchRbac:
+    enabled: false
+  runaiIntegration:
+    enabled: false
+  image:
+    repository: quay.io/rh-demos/kueue-fakegpu
+    tag: "fake-gpu-status-updater-ff9c0e9@sha256:8682531efa57f266ac289d0810676ae3d9aabe8731ce89c15f5f68cab8f0e8b6"
+    pullPolicy: IfNotPresent
+
+statusExporter:
+  enabled: true
+  image:
+    repository: quay.io/rh-demos/kueue-fakegpu
+    tag: "fake-gpu-status-exporter-ff9c0e9@sha256:5f044f25c711913e94451ca7456e009fe653f93b6f065b2d57d34de2454786b2"
+    pullPolicy: IfNotPresent
+
+topologyServer:
+  enabled: true
+  image:
+    repository: quay.io/rh-demos/kueue-fakegpu
+    tag: "fake-gpu-topology-server-ff9c0e9@sha256:a87078e1f32cd2b1bee505e53b290e6503ef56f816876c205c25b30f3fe4c60f"
+    pullPolicy: IfNotPresent
+
+ubuntu:
+  image:
+    repository: quay.io/rh-demos/kueue-fakegpu
+    tag: "ubuntu-24.04-showroom@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391"
+
+kwokGpuDevicePlugin:
+  enabled: false
+kwokDraPlugin:
+  enabled: false
+kwokComputeDomainDraPlugin:
+  enabled: false
+draPlugin:
+  enabled: false
+computeDomainController:
+  enabled: false
+computeDomainDraPlugin:
+  enabled: false
+migFaker:
+  enabled: false
+
+topologyConfigMap:
+  enabled: true
+topology:
+  nodePoolLabelKey: gpulab.example.com/pool
+  migStrategy: none
+  nodePools:
+    default: null
+    showroom:
+      gpuProduct: NVIDIA-L40S
+      gpuCount: 8
+      gpuMemory: 49152

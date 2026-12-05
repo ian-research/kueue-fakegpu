@@ -1,0 +1,18 @@
+# Pass after fake-values.yaml to select the Showroom GB200 NVL profile.
+# The simulator advertises whole GPUs and the MIG resource types independently.
+topology:
+  migStrategy: mixed
+  nodePools:
+    showroom:
+      gpuProduct: NVIDIA-GB200-NVL
+      gpuCount: 8
+      gpuMemory: 196608
+      otherDevices:
+        - name: nvidia.com/mig-1g.23gb
+          count: 56
+        - name: nvidia.com/mig-2g.47gb
+          count: 16
+        - name: nvidia.com/mig-3g.93gb
+          count: 16
+        - name: nvidia.com/mig-7g.189gb
+          count: 8

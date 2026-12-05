@@ -1,0 +1,56 @@
+apiVersion: kueue.x-k8s.io/v1beta2
+kind: Topology
+metadata:
+  name: showroom-topology
+  labels:
+    gpulab.example.com/lab: showroom
+spec:
+  levels:
+    - nodeLabel: topology.kubernetes.io/zone
+    - nodeLabel: kubernetes.io/hostname
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: showroom-kueue-lab-reader
+  labels:
+    gpulab.example.com/lab: showroom
+rules:
+  - apiGroups: [kueue.x-k8s.io]
+    resources: [topologies]
+    resourceNames: [showroom-topology]
+    verbs: [get]
+  - apiGroups: [kueue.x-k8s.io]
+    resources: [resourceflavors]
+    resourceNames: [showroom-l40s]
+    verbs: [get]
+  - apiGroups: [kueue.x-k8s.io]
+    resources: [cohorts]
+    resourceNames: [showroom-gpu]
+    verbs: [get]
+  - apiGroups: [kueue.x-k8s.io]
+    resources: [clusterqueues]
+    resourceNames: [showroom-unreserved, showroom-reserved-user1, showroom-reserved, showroom-priority]
+    verbs: [get]
+  - apiGroups: [kueue.x-k8s.io]
+    resources: [workloadpriorityclasses]
+    resourceNames: [showroom-standard, showroom-high]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: showroom-kueue-lab-reader
+  labels:
+    gpulab.example.com/lab: showroom
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: showroom-kueue-lab-reader
+subjects:
+  - apiGroup: rbac.authorization.k8s.io
+    kind: User
+    name: user1
+  - apiGroup: rbac.authorization.k8s.io
+    kind: User
+    name: user2
